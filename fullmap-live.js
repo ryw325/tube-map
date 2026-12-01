@@ -26,6 +26,7 @@
 
   function create(o) {
     const { scope, graph, apiUrl, colour, onChange } = o;
+    const ALIAS = o.alias || null, LANE_AT = o.laneAt || null;      // ?track (connector rebuild): NaPTAN id -> connector, and each line's lane on each edge from fullmap.js
     const lines = graph.lines, LIVE = Object.keys(lines).filter(l => !NO_FEED.has(l) && colour(l));
     const A = {}, XY = {}, NAME = {}, IDX = {}, BOX = {};          // per line: track graph, station positions, names, name -> id, bounding box of its track
     for (const lid of LIVE) {
@@ -36,8 +37,10 @@
         const p = sg.path; if (!p || p.length < 2) continue;
         let len = 0; for (let i = 1; i < p.length; i++) len += dist(p[i - 1], p[i]);
         const u = sg.u || [], vl = p.map((_, j) => ((u[j - 1] || 0) + (u[j] || 0)) / (j > 0 && j < p.length - 1 ? 2 : 1));      // stripe lane at each point (shared track side by side)
-        (adj.get(sg.a) || adj.set(sg.a, []).get(sg.a)).push({ to: sg.b, pts: p, vl, len });
-        (adj.get(sg.b) || adj.set(sg.b, []).get(sg.b)).push({ to: sg.a, pts: p.slice().reverse(), vl: vl.map(x => -x).reverse(), len });
+        let rf = null, rb = null;                                     // ?track: each point's edge, distance from its node a, and direction (+1 a to b), so the lane is read live from fullmap.js
+        if (sg.ei !== undefined) { let s = 0; rf = p.map((q, j) => { if (j) s += dist(p[j - 1], q); return [sg.ei, s, 1]; }); rb = rf.map(r => [r[0], r[1], -1]).reverse(); }
+        (adj.get(sg.a) || adj.set(sg.a, []).get(sg.a)).push({ to: sg.b, pts: p, vl, len, rf });
+        (adj.get(sg.b) || adj.set(sg.b, []).get(sg.b)).push({ to: sg.a, pts: p.slice().reverse(), vl: vl.map(x => -x).reverse(), len, rf: rb });
         for (const q of p) { if (q[0] < x0) x0 = q[0]; if (q[0] > x1) x1 = q[0]; if (q[1] < y0) y0 = q[1]; if (q[1] > y1) y1 = q[1]; }
       }
       A[lid] = adj; BOX[lid] = [x0, y0, x1, y1];
@@ -50,7 +53,7 @@
     const inCore = l => !!(CORE && CORE.lines[l]);
     const S = { live: false, wanted: [], fetched: {}, inflight: false, ok: 0, err: null, lastKick: 0, parseMs: 0, parseMax: 0, polls: 0, lastNow: 0 };
 
-    const resolve = (lid, nap, name) => (A[lid].has(nap) ? nap : IDX[lid][norm(name)] || null);
+    const resolve = (lid, nap, name) => (A[lid].has(nap) ? nap : ALIAS && ALIAS[nap] && A[lid].has(ALIAS[nap]) ? ALIAS[nap] : IDX[lid][norm(name)] || null);
 
     /* ---------- route over the real track ---------- */
     const SP_CACHE = new Map();                                               // v4.04: the track between two stops never changes, so each is worked out once
@@ -72,9 +75,9 @@
       return out.reverse();
     }
     function buildRoute(t) {
-      const lid = t.line, plan = t.plan, pts = [], lanes = [], stopAt = [];
-      const push = (p, l) => { if (!pts.length || dist(pts[pts.length - 1], p) > 0.05) { pts.push(p); lanes.push(l || 0); } };
-      const pushE = e => e.pts.forEach((p, j) => push(p, e.vl[j]));
+      const lid = t.line, plan = t.plan, pts = [], lanes = [], refs = [], stopAt = [];
+      const push = (p, l, r) => { if (!pts.length || dist(pts[pts.length - 1], p) > 0.05) { pts.push(p); lanes.push(l || 0); refs.push(r || null); } else if (r && !refs[refs.length - 1]) refs[refs.length - 1] = r; };
+      const pushE = e => e.pts.forEach((p, j) => push(p, e.vl[j], e.rf && e.rf[j]));
       let prevId = null;
       if (plan.length) {                                              // where the train comes from: the neighbour of its first stop that is not its next one
         const first = plan[0].sid, second = plan[1] && plan[1].sid, ns = (A[lid].get(first) || []).filter(e => e.to !== second);
@@ -84,7 +87,7 @@
           prevId = (pick || ns[0]).to;
         }
         t.prevId = prevId; t.prevFirst = first;
-        if (prevId !== null) { const e = (A[lid].get(first) || []).find(x => x.to === prevId); if (e) { const r = { pts: e.pts.slice().reverse(), vl: e.vl.map(x => -x).reverse() }; pushE(r); } }
+        if (prevId !== null) { const e = (A[lid].get(first) || []).find(x => x.to === prevId); if (e) { const r = { pts: e.pts.slice().reverse(), vl: e.vl.map(x => -x).reverse(), rf: e.rf && e.rf.map(q => [q[0], q[1], -q[2]]).reverse() }; pushE(r); } }
       }
       if (!pts.length) push(XY[lid][plan[0].sid]);
       stopAt.push(cum(pts));
@@ -94,7 +97,7 @@
         stopAt.push(cum(pts));
       }
       const c = [0]; for (let i = 1; i < pts.length; i++) c.push(c[i - 1] + dist(pts[i - 1], pts[i]));
-      t.pts = pts; t.lanes = lanes; t.cum = c; t.stopAt = stopAt.map(x => x);
+      t.pts = pts; t.lanes = lanes; t.refs = refs; t.trk = !!LANE_AT && refs.some(Boolean); t.cum = c; t.stopAt = stopAt.map(x => x);
       t.D = stopAt.map(x => c.length ? Math.min(x, c[c.length - 1]) : 0);
       // timeline: [time, distance] knots
       const v0 = speedOf(lid); let v = v0;
@@ -120,6 +123,11 @@
       let lo = 0, hi = c.length - 1; d = Math.max(0, Math.min(c[hi], d));
       while (hi - lo > 1) { const m = (lo + hi) >> 1; if (c[m] <= d) lo = m; else hi = m; }
       const u = (d - c[lo]) / Math.max(1e-6, c[hi] - c[lo]), a = p[lo], b = p[hi];
+      if (t.trk) {                                                    // ?track: the lane now (lines switched on, zoom), + = right of the direction of travel
+        const ra = t.refs[lo], rb = t.refs[hi], la = ra ? LANE_AT(t.line, ra[0], ra[1]) * ra[2] : null, lb = rb ? LANE_AT(t.line, rb[0], rb[1]) * rb[2] : la;
+        if (la === null) return [[a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], Math.atan2(b[1] - a[1], b[0] - a[0]), lb === null ? 0 : lb];
+        return [[a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], Math.atan2(b[1] - a[1], b[0] - a[0]), la + (lb - la) * u];
+      }
       return [[a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], Math.atan2(b[1] - a[1], b[0] - a[0]), t.lanes[lo] + (t.lanes[hi] - t.lanes[lo]) * u];
     }
     function project(t, xy) {                                         // distance along the route of the point nearest xy (keeps a train where it is when its route is rebuilt)
@@ -186,17 +194,17 @@
       for (const [k, t] of trains) if (t.core && !seen.has(k)) trains.delete(k);   // the core has let it go (it has faded out)
     }
     function coreGeom(t, sids) {                                              // its stops joined over the real track; stopAt: distance of each stop
-      const lid = t.line, pts = [], lanes = [], stopAt = [];
-      const push = (p, l) => { if (!pts.length || dist(pts[pts.length - 1], p) > 0.05) { pts.push(p); lanes.push(l || 0); } };
+      const lid = t.line, pts = [], lanes = [], refs = [], stopAt = [];
+      const push = (p, l, r) => { if (!pts.length || dist(pts[pts.length - 1], p) > 0.05) { pts.push(p); lanes.push(l || 0); refs.push(r || null); } else if (r && !refs[refs.length - 1]) refs[refs.length - 1] = r; };
       let prev = null;
       sids.forEach((sid, i) => {
         if (!sid || !XY[lid][sid]) { stopAt.push(stopAt.length ? stopAt[stopAt.length - 1] : 0); return; }
         if (prev === null) push(XY[lid][sid], 0);
-        else { const r = shortest(lid, prev, sid); if (r) r.forEach(e => e.pts.forEach((q, j) => push(q, e.vl[j]))); else push(XY[lid][sid], 0); }
+        else { const r = shortest(lid, prev, sid); if (r) r.forEach(e => e.pts.forEach((q, j) => push(q, e.vl[j], e.rf && e.rf[j]))); else push(XY[lid][sid], 0); }
         prev = sid; stopAt.push(cum(pts));
       });
       const c = [0]; for (let i = 1; i < pts.length; i++) c.push(c[i - 1] + dist(pts[i - 1], pts[i]));
-      t.pts = pts.length ? pts : [[0, 0]]; t.lanes = lanes; t.cum = c; t.stopAt = stopAt; t.v = speedOf(lid);
+      t.pts = pts.length ? pts : [[0, 0]]; t.lanes = lanes; t.refs = refs; t.trk = !!LANE_AT && refs.some(Boolean); t.cum = c; t.stopAt = stopAt; t.v = speedOf(lid);
     }
     function coreAdvance(t, now) {
       const T = now + CORE.clockOffset, c = t.c, pos = CoreLib.positionAt(c, T);
@@ -274,7 +282,9 @@
     const darkText = hex => { const n = parseInt(hex.slice(1), 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255; return (0.299 * r + 0.587 * g + 0.114 * b) > 165; };
     function lineWidthPx(pxPerM) { return Math.max(2, Math.min(6.5, 24 * pxPerM)); }      // the same as the track lines drawn by fullmap.js
     function where(t, pxPerM) {                                      // map position of the train, moved to its own stripe lane on shared track
-      const [p, ang, lane] = xyAt(t, t.disp), lw = lineWidthPx(pxPerM), off = (pxPerM >= 0.05 ? lw * 0.92 : 0) * lane / pxPerM;
+      const [p, ang, lane] = xyAt(t, t.disp), lw = lineWidthPx(pxPerM);
+      if (t.trk) { const off = lw * 0.92 * lane / pxPerM; return [[p[0] + Math.sin(ang) * off, p[1] - Math.cos(ang) * off], ang]; }      // ?track: to the right, as the stripes are drawn, at every zoom
+      const off = (pxPerM >= 0.05 ? lw * 0.92 : 0) * lane / pxPerM;
       return [[p[0] - Math.sin(ang) * off, p[1] + Math.cos(ang) * off], ang];
     }
     function pathFor(boat, L, W, capsule, notch) {
@@ -416,7 +426,8 @@
       get live() { return S.live; }, get core() { return CORE; }, get trains() { return trains.size; }, get state() { return S; }, get lines() { return S.wanted.length; },
       count(view) { let n = 0; const now = Date.now(); for (const t of trains.values()) { if (!t.pts || t.dead || !t.plan.length || hiddenT(t, now)) continue; const p = xyAt(t, t.disp)[0]; if (p[0] >= view.x0 && p[0] <= view.x1 && p[1] >= view.y0 && p[1] <= view.y1) n++; } return n; },
       setLabels(m) { S.labelMode = m; },
-      get blur() { return !!S.blur; }, get ringsHidden() { return !!S.ringsHidden; }
+      get blur() { return !!S.blur; }, get ringsHidden() { return !!S.ringsHidden; },
+      debugTrain(key) { const t = trains.get(key); if (!t || !t.pts) return null; const c = t.cum; let lo = 0; while (lo < c.length - 2 && c[lo + 1] <= t.disp) lo++; return { disp: t.disp, lo, n: t.pts.length, trk: t.trk, refs: t.refs && t.refs.slice(Math.max(0, lo - 2), lo + 3), xy: xyAt(t, t.disp), sids: t.sids || (t.plan || []).map(x => x.sid) }; }
     };
   }
   window.UndercurrentFullMapLive = { create };

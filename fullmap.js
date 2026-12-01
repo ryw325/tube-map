@@ -212,6 +212,8 @@
       document.head.appendChild(tag);
     };
 
+    const TRACK = !/[?&]legacy(=|&|$)/.test(location.search);    // v5.01: the lines are drawn from geo/track_graph.js (connector rebuild); ?legacy draws them the old way, for one version
+    const CONS = TRACK && /[?&](track|review)(=|&|$)/.test(location.search);      // v5.01: the red connectors (a build aid) show only with ?track or ?review
     /* ---------- What is shown (v3.59 filters; v3.60: Layers pop-up with icon, line and label switches) ---------- */
     const on = { fare: false, cc: false, ulez: false, boroughs: false };      // zones and boundaries: off to start with
     const TYPES = [["bridge", "Bridges"], ["worship", "Places of worship"], ["palace", "Palaces and castles"], ["monument", "Monuments"], ["tower", "Towers"], ["museum", "Museums"], ["theatre", "Theatres and halls"], ["civic", "Civic buildings"], ["stadium", "Stadiums"], ["attraction", "Attractions"], ["airport", "Airports"]];
@@ -490,7 +492,7 @@
         if (/^rb/.test(lid) || !lineOn(lid)) continue;                                                               // boats are thin dashed routes on the river, not rails
         for (const sg of RG.d.lines[lid].segments) {
           const b = sg._b; if (b[2] < bx0 || b[0] > bx1 || b[3] < by0 || b[1] > by1) continue;
-          let P = sg.path.map(p => [toScreenX(p[0]), toScreenY(p[1])]); if (stripe && sg._u.some(u => u)) P = offsetPts(P, sg._u.map(u => u * stripe));
+          const P = segScreen(sg, lid, stripe);
           let px = P[0][0], py = P[0][1];
           for (let i = 1; i < P.length; i++) {
             const qx = P[i][0], qy = P[i][1]; if (i < P.length - 1 && Math.abs(qx - px) + Math.abs(qy - py) < 4) continue;      // thin out vertices closer than 4 px
@@ -692,7 +694,7 @@
     function prepRG(d) {
       const ids = Object.keys(d.lines).filter(l => LINE_COL[l]).sort((a, b) => (b === "national-rail") - (a === "national-rail") || (a === "thameslink") - (b === "thameslink") || (a === "circle" || a === "hammersmith-city") - (b === "circle" || b === "hammersmith-city"));   // Thameslink is drawn last: no Tube line hides it where they cross or run together
       for (const lid of ids) {
-        const ends = {};
+        const ends = {}; d.lines[lid]._id = lid;
         for (const sg of d.lines[lid].segments) {
           let x0 = 1e12, y0 = 1e12, x1 = -1e12, y1 = -1e12; for (const p of sg.path) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
           sg._b = [x0, y0, x1, y1];
@@ -719,6 +721,130 @@
       }
       return out;
     }
+    /* ---------- Connector rebuild, stage 4 (?track, local): the lines are drawn from geo/track_graph.js (made by tools/geo/track_build.py and track_order.py) ----------
+       One track graph for every mode except the boats, the cable car and the Woolwich Ferry (still from rail_graph.js). Each edge runs connector to connector and
+       carries its lines in one order (left to right standing at node a looking to b). Lanes are worked out here from the lines switched on: on an edge with k lines
+       shown, the line at place q is (q - (k - 1) / 2) stripes to the right of a to b. Where a line's lane differs between two edges (a line joins or leaves next to it),
+       both ends ease to the average over a short distance, so the stripe meets itself at the connector with no gap or step. Live trains use the same lanes (laneAt). */
+    let TK = null;
+    function prepTrack(T) {
+      const E = T.edges, N = new Map(T.nodes.map(n => [n.id, n])), cont = new Map(), add = (k, j) => { const a = cont.get(k); if (a) { if (!a.includes(j)) a.push(j); } else cont.set(k, [j]); };
+      for (const e of E) {
+        let x0 = 1e12, y0 = 1e12, x1 = -1e12, y1 = -1e12; const c = [0], P = e.path;
+        for (let i = 0; i < P.length; i++) { const p = P[i]; if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; if (i) c.push(c[i - 1] + Math.hypot(p[0] - P[i - 1][0], p[1] - P[i - 1][1])); }
+        e._b = [x0, y0, x1, y1]; e._c = c; e._len = c[c.length - 1];
+      }
+      for (const lid in T.lines) for (const r of T.lines[lid].routes) for (let k = 1; k < r.length; k++) {      // where each line goes on to from each edge, from its own routes
+        const i = Math.abs(r[k - 1]) - 1, j = Math.abs(r[k]) - 1, v = r[k - 1] > 0 ? E[i].b : E[i].a; add(lid + "|" + v + "|" + i, j); add(lid + "|" + v + "|" + j, i);
+      }
+      const conn = T.nodes.filter(n => n.kind !== "station");                     // the red connectors: branch points and line ends
+      const at = new Map(); for (const e of E) for (const v of [e.a, e.b]) { const s = at.get(v) || at.set(v, new Set()).get(v); for (const l of e.lines) s.add(l); }
+      for (const n of conn) n._lines = [...(at.get(n.id) || [])].sort();
+      return { T, E, N, cont, conn, sig: null, lane: null };
+    }
+    function trackLanes() {                       // per edge and line shown: [lane, eased lane at node a, eased lane at node b], in stripes, + = right of a to b
+      const sig = GROUPS.map(k => show[k] ? 1 : 0).join("");
+      if (TK.sig === sig) return TK.lane;
+      const E = TK.E, c = new Map(), lane = new Map();
+      E.forEach((e, i) => { const vis = e.order.filter(lineOn), k = vis.length; vis.forEach((l, q) => c.set(i + "|" + l, q - (k - 1) / 2)); });
+      // At each connector, every edge of a line that meets there gets one shared value, so the stripe meets itself on every branch with no step.
+      // Values are taken to the right of the way out of the connector along each edge (x). Edges the line runs between (from its routes) are on
+      // opposite sides of the connector (s = +1 / -1); the shared value M is the average of s * x, and each edge then ends at s * M.
+      const at = new Map();                          // line|node -> edges of that line shown there
+      for (const key of c.keys()) { const bar = key.indexOf("|"), i = +key.slice(0, bar), l = key.slice(bar + 1); for (const v of [E[i].a, E[i].b]) { const k = l + "|" + v; (at.get(k) || at.set(k, []).get(k)).push(i); } }
+      const ends = new Map();                        // i|l|v -> lane at that end (stripes, + = right of a to b)
+      for (const [k, list] of at) {
+        const bar = k.indexOf("|"), l = k.slice(0, bar), v = k.slice(bar + 1), out = i => (E[i].a === v ? 1 : -1) * c.get(i + "|" + l);
+        const side = new Map(); let ok = true;
+        for (const i0 of list) {
+          if (side.has(i0)) continue; side.set(i0, 1); const comp = [i0], todo = [i0];
+          while (todo.length) { const i = todo.pop(); for (const j of TK.cont.get(l + "|" + v + "|" + i) || []) { if (!c.has(j + "|" + l)) continue; if (!side.has(j)) { side.set(j, -side.get(i)); comp.push(j); todo.push(j); } else if (side.get(j) === side.get(i)) ok = false; } }
+          if (!ok) break;
+          const M = comp.reduce((a, i) => a + side.get(i) * out(i), 0) / comp.length;
+          for (const i of comp) ends.set(i + "|" + l + "|" + v, (E[i].a === v ? 1 : -1) * side.get(i) * M);
+        }
+        if (!ok) for (const i of list) ends.set(i + "|" + l + "|" + v, c.get(i + "|" + l));     // an odd loop of routes here: no easing at this connector
+      }
+      for (const [key, ci] of c) {
+        const bar = key.indexOf("|"), i = +key.slice(0, bar), l = key.slice(bar + 1), e = E[i];
+        lane.set(key, [ci, ends.get(i + "|" + l + "|" + e.a), ends.get(i + "|" + l + "|" + e.b)]);
+      }
+      TK.sig = sig; TK.lane = lane; return lane;
+    }
+    const easeLen = (e, stripe) => Math.min(e._len * 0.45, Math.max(60, 8 * stripe / view.s));       // a lane change takes about 8 stripe widths (at least 60 m)
+    function trackLaneAt(i, l, d, stripe) {        // lane (stripes, + = right of a to b) of line l on edge i at d metres from node a
+      const L = trackLanes().get(i + "|" + l); if (!L) return 0;
+      const e = TK.E[i], k = easeLen(e, stripe), w = x => x < k ? 0.5 * (1 + Math.cos(Math.PI * x / k)) : 0;
+      return L[0] + (L[1] - L[0]) * w(d) + (L[2] - L[0]) * w(e._len - d);
+    }
+    function offsetPtsV(P, V) {                    // as offsetPts, with an offset per vertex
+      const n = P.length; if (n < 2) return P; const N = [], out = [];
+      for (let i = 0; i < n - 1; i++) { const dx = P[i + 1][0] - P[i][0], dy = P[i + 1][1] - P[i][1], L = Math.hypot(dx, dy) || 1; N.push([-dy / L, dx / L]); }
+      for (let j = 0; j < n; j++) {
+        let nx, ny, d = 1;
+        if (j === 0) { nx = N[0][0]; ny = N[0][1]; } else if (j === n - 1) { nx = N[n - 2][0]; ny = N[n - 2][1]; }
+        else { const a = N[j - 1], b = N[j]; nx = a[0] + b[0]; ny = a[1] + b[1]; const ml = Math.hypot(nx, ny); if (ml < 1e-6) { nx = a[0]; ny = a[1]; } else { nx /= ml; ny /= ml; d = Math.max(0.55, nx * a[0] + ny * a[1]); } }
+        out.push([P[j][0] + nx * V[j] / d, P[j][1] + ny * V[j] / d]);
+      }
+      return out;
+    }
+    function segScreen(sg, lid, stripe) {          // a piece of one line's track on screen, on its stripe lane
+      const P = sg.path.map(p => [toScreenX(p[0]), toScreenY(p[1])]);
+      if (sg._t !== undefined) {
+        if (!stripe) return P;
+        const L = trackLanes().get(sg._t + "|" + lid); if (!L || (!L[0] && !L[1] && !L[2])) return P;
+        const e = TK.E[sg._t], k = easeLen(e, stripe), w = x => x < k ? 0.5 * (1 + Math.cos(Math.PI * x / k)) : 0;
+        return offsetPtsV(P, e._c.map(d => (L[0] + (L[1] - L[0]) * w(d) + (L[2] - L[0]) * w(e._len - d)) * stripe));
+      }
+      return stripe && sg._u.some(u => u) ? offsetPts(P, sg._u.map(u => u * stripe)) : P;
+    }
+    function trackRG() {                           // the track graph in the shape the drawing code takes (one piece per edge and line), plus today's boats and cable car
+      const d = { lines: {} };
+      for (const lid in TK.T.lines) if (LINE_COL[lid]) d.lines[lid] = { segments: [] };
+      TK.E.forEach((e, i) => { for (const l of e.lines) if (d.lines[l]) d.lines[l].segments.push({ a: e.a, b: e.b, path: e.path, _b: e._b, _t: i, _u: [] }); });
+      for (const lid in railD.lines) if (!d.lines[lid] && /^rb|cable|ferry/.test(lid)) d.lines[lid] = railD.lines[lid];
+      return prepRG(d);
+    }
+    function trackLiveGraph() {                    // the same for the live layer: stations are connectors, NaPTAN ids reach them through alias
+      const lines = {}, alias = {};
+      for (const n of TK.T.nodes) for (const id of n.stations || []) if (!(id in alias)) alias[id] = n.id;
+      for (const lid in TK.T.lines) {
+        const L = TK.T.lines[lid];
+        lines[lid] = { stations: L.stations.map(id => { const n = TK.N.get(id); return { id, x: n.x, y: n.y, name: n.name || id }; }), segments: [] };
+      }
+      TK.E.forEach((e, i) => { for (const l of e.lines) if (lines[l]) lines[l].segments.push({ a: e.a, b: e.b, path: e.path, ei: i }); });
+      for (const lid in railD.lines) if (!lines[lid] && /^rb|cable|ferry/.test(lid)) lines[lid] = railD.lines[lid];
+      return { lines, alias };
+    }
+    let conHits = [], conDot = null;
+    function drawConnectors() {                    // red circles at branch points and line ends (Ryan, 25 Nov), on top of the lines, the size of the small station icon
+      conHits = []; if (!TK || !anyLines()) return;
+      const c = ctx2, r = Math.max(2.4, Math.min(3.6, lineW() * 0.6)), [x0, y0, x1, y1] = lineBox();
+      const k = Math.round(r * 10) + "|" + dpr;          // one small picture of the dot, stamped at each connector (much quicker than filling hundreds of circles)
+      if (!conDot || conDot.k !== k) { const R = Math.ceil((r + 1) * dpr), cv = document.createElement("canvas"); cv.width = cv.height = 2 * R; const g = cv.getContext("2d"); g.scale(dpr, dpr); g.beginPath(); g.arc(R / dpr, R / dpr, r, 0, 6.2832); g.fillStyle = "#E0201B"; g.fill(); g.lineWidth = 1.2; g.strokeStyle = "#FFFFFF"; g.stroke(); conDot = { k, cv, h: R / dpr }; }
+      const ga = c.globalAlpha; c.globalAlpha = 1;
+      for (const n of TK.conn) {
+        if (n.x < x0 || n.x > x1 || n.y < y0 || n.y > y1 || !n._lines.some(lineOn)) continue;
+        const x = toScreenX(n.x), y = toScreenY(n.y);
+        c.drawImage(conDot.cv, x - conDot.h, y - conDot.h, 2 * conDot.h, 2 * conDot.h); conHits.push([x, y, r, n]);
+      }
+      c.globalAlpha = ga;
+    }
+    function trackRef(px, py) {                    // for review notes: the connector under the point, or else the nearest edge
+      if (!TK) return "";
+      let best = null, bd = 14; for (const n of TK.T.nodes) { const d = Math.hypot(toScreenX(n.x) - px, toScreenY(n.y) - py); if (d < bd) { bd = d; best = n; } }
+      if (best) return "connector " + best.id + (best.kind === "station" ? "" : " (" + best.kind + ")");
+      let be = null; bd = 30;
+      for (const e of TK.E) {
+        const b = e._b; if (toScreenX(b[2]) < px - 30 || toScreenX(b[0]) > px + 30 || toScreenY(b[1]) < py - 30 || toScreenY(b[3]) > py + 30) continue;
+        for (let i = 1; i < e.path.length; i++) {
+          const ax = toScreenX(e.path[i - 1][0]), ay = toScreenY(e.path[i - 1][1]), dx = toScreenX(e.path[i][0]) - ax, dy = toScreenY(e.path[i][1]) - ay, l2 = dx * dx + dy * dy;
+          const t = l2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0, d = Math.hypot(ax + t * dx - px, ay + t * dy - py);
+          if (d < bd) { bd = d; be = e; }
+        }
+      }
+      return be ? "edge " + be.id : "";
+    }
     function smoothTo(c, Q) {            // a curve through the middle of each corner: smooth, and it never strays far from the track
       if (Q.length < 2) return; c.moveTo(Q[0][0], Q[0][1]);
       for (let i = 1; i < Q.length - 1; i++) c.quadraticCurveTo(Q[i][0], Q[i][1], (Q[i][0] + Q[i + 1][0]) / 2, (Q[i][1] + Q[i + 1][1]) / 2);
@@ -731,8 +857,7 @@
       const [x0, y0, x1, y1] = bx;
       for (const sg of L.segments) {
         const b = sg._b; if (b[2] < x0 || b[0] > x1 || b[3] < y0 || b[1] > y1) continue;
-        const P = sg.path.map(p => [toScreenX(p[0]), toScreenY(p[1])]);
-        smoothTo(c, stripe && sg._u.some(u => u) ? offsetPts(P, sg._u.map(u => u * stripe)) : P);
+        smoothTo(c, segScreen(sg, L._id, stripe));
       }
       for (const pts of L._joins) for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) {   // close the little gaps where neighbouring pairs met the track at slightly different points
         const d = Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]);
@@ -873,10 +998,10 @@
       view: () => ({ cx: view.cx, cy: view.cy, s: view.s, W, H }), scale: () => view.s,
       screenToWorld: (px, py) => [view.cx + (px - W / 2) / view.s, view.cy - (py - H / 2) / view.s],
       styleInfo: () => { const t = STYLES.find(q => q.id === style) || STYLES[0]; return { id: t.id, name: t.name }; },
-      nearest: (px, py) => { let best = null, bd = 28; for (const st of stations) { const d = Math.hypot(toScreenX(st.x) - px, toScreenY(st.y) - py); if (d < bd) { bd = d; best = st.name; } } return best; },
-      layers: () => { const o = []; for (const k of ["fare", "cc", "ulez", "boroughs"]) if (on[k]) o.push(k === "cc" ? "Congestion Charge" : k === "fare" ? "Fare zones" : k === "ulez" ? "ULEZ" : "Boroughs"); if (show.cut) o.push("Roads cut at lines"); for (const k of GROUPS) if (!show[k]) o.push(k + " off"); if (!show.labels) o.push("names off"); if (!show.icons) o.push("icons off"); return o.join(", "); }
+      nearest: (px, py) => { let best = null, bd = 28; for (const st of stations) { const d = Math.hypot(toScreenX(st.x) - px, toScreenY(st.y) - py); if (d < bd) { bd = d; best = st.name; } } if (TK) { const r = trackRef(px, py); if (r) return best ? best + ", " + r : r; } return best; },
+      layers: () => { const o = []; for (const k of ["fare", "cc", "ulez", "boroughs"]) if (on[k]) o.push(k === "cc" ? "Congestion Charge" : k === "fare" ? "Fare zones" : k === "ulez" ? "ULEZ" : "Boroughs"); if (show.cut) o.push("Roads cut at lines"); for (const k of GROUPS) if (!show[k]) o.push(k + " off"); if (!show.labels) o.push("names off"); if (!show.icons) o.push("icons off"); if (TK) o.push("track graph"); return o.join(", "); }
     });
-    if (ctx.debug) window.__fm = { get style() { return style; }, get cut() { return show.cut; }, setStyle, setCut(v) { show.cut = !!v; dirty(); }, get view() { return view; }, redraw() { draw(); }, get labels() { return Object.assign({}, labelStats); }, get pills() { return { alpha: pillAlpha(performance.now()), to: pillTo, idleMs: performance.now() - lastAct }; }, poke: () => poke(), setIdle(ms) { lastAct = performance.now() - ms; }, clockTick, drawMs(n) { const t0 = performance.now(); for (let i = 0; i < n; i++) draw(); return (performance.now() - t0) / n; }, get roadsLook() { return look() && look().roads; }, get rail() { return RG; }, get stationList() { return stations; }, get lineCols() { return RG ? Object.fromEntries(RG.ids.map(id => [id, lineColour(id)])) : null; }, get clockText() { return nclockT.textContent; }, cardTick() { cardKey = ""; cardTick(); }, get card() { return { text: vcardT.textContent, sky: vcard.dataset.sky || "" }; } };
+    if (ctx.debug) window.__fm = { get style() { return style; }, get cut() { return show.cut; }, setStyle, setCut(v) { show.cut = !!v; dirty(); }, get view() { return view; }, redraw() { draw(); }, get labels() { return Object.assign({}, labelStats); }, get pills() { return { alpha: pillAlpha(performance.now()), to: pillTo, idleMs: performance.now() - lastAct }; }, poke: () => poke(), setIdle(ms) { lastAct = performance.now() - ms; }, clockTick, drawMs(n) { const t0 = performance.now(); for (let i = 0; i < n; i++) draw(); return (performance.now() - t0) / n; }, get roadsLook() { return look() && look().roads; }, get rail() { return RG; }, get track() { return TK; }, trackLaneAt, linePts(lid) { const st = stripeOf(lineW()), L = RG && RG.d.lines[lid]; return L ? L.segments.map(sg => segScreen(sg, lid, st)) : []; }, get stationList() { return stations; }, get lineCols() { return RG ? Object.fromEntries(RG.ids.map(id => [id, lineColour(id)])) : null; }, get clockText() { return nclockT.textContent; }, cardTick() { cardKey = ""; cardTick(); }, get card() { return { text: vcardT.textContent, sky: vcard.dataset.sky || "" }; } };
 
     /* ---------- Layers pop-up (left panel button) ---------- */
     function setupLayers() {
@@ -1145,6 +1270,7 @@
       edgeLine();
       drawLines();
       drawExitTracks();
+      if (CONS) drawConnectors();
       const placed = []; tapHits = [];           // v4.09: every station icon, landmark and airport badge drawn this frame, for tap-to-centre
       const lmItems = layoutLandmarks(placed);
       if (stations.length) drawStations(dpr, placed);
@@ -1259,6 +1385,8 @@
       if (h) { centreOn(h[4], h[5]); return; }
       const t = LIVE && LIVE.live && LIVE.hit(x, y, toScreenX, toScreenY, Date.now());
       if (t) { lastTap = { t: Date.now(), key: t.key, line: t.line, dest: t.dest || null }; centreOn(view.cx + (t.x - W / 2) / view.s, view.cy - (t.y - H / 2) / view.s); trainTip(t); return; }
+      if (CONS) { let cb = null, cd = 1e9; for (const q of conHits) { const d = Math.hypot(q[0] - x, q[1] - y); if (d <= q[2] + 5 && d < cd) { cd = d; cb = q; } }      // ?track: a red connector shows its id and the lines that meet there
+        if (cb) { const n = cb[3]; showTip("Connector " + n.id + (n.kind === "end" ? " (line end)" : " (branch)"), n._lines.map(l => LINE_NAMES[l] || l).join(", "), cb[0], cb[1]); return; } }
       let best = null, bd = 1e9;                       // the nearest icon under the tap (a few pixels of slack for fingers)
       for (const q of tapHits) { const d = Math.hypot(q[0] - x, q[1] - y); if (d <= q[2] + 6 && d < bd) { bd = d; best = q; } }
       if (best) centreOn(best[3], best[4]);
@@ -1348,15 +1476,30 @@
     }
     function ensureNR() {
       if (!show.national || nrD || nrLoading) return; nrLoading = true;
-      loadJS("geo/nr_graph.js", "UC_NRGRAPH", d => { nrLoading = false; nrD = d; if (RG && injectNR()) { RG = prepRG(railD); } dirty(); }, () => { nrLoading = false; });
+      loadJS("geo/nr_graph.js", "UC_NRGRAPH", d => { nrLoading = false; nrD = d; if (RG && injectNR() && !TK) { RG = prepRG(railD); } dirty(); }, () => { nrLoading = false; });
     }
-    let railD = null, stnD = null;
+    let railD = null, stnD = null, trkD = TRACK ? null : false;            // ?track: wait for the track graph too (false: not wanted, or it failed to load and the map is drawn as today)
+    if (TRACK) loadJS("geo/track_graph.js", "UC_TRACK", d => { trkD = d; railReady(); }, () => { trkD = false; railReady(); });
     function railReady() {                                   // both the rail graph and the stations are here
-      if (!railD || !stnD || RG) return;
+      if (!railD || !stnD || RG || (TRACK && trkD === null)) return;
       snapLinesToStations(railD, stnD); injectNR();
       const d = railD;
-      RG = prepRG(d);
-      if (window.UndercurrentFullMapLive) { LIVE = window.UndercurrentFullMapLive.create({ scope, graph: d, apiUrl, colour: lineColour, onChange: livePanel, lineShown: lineOn }); try { const c = document.querySelector('input[name="lbl"]:checked'); if (c && c.value === "num") show.train = "vid"; } catch (x) {} LIVE.setLabels(show.train); }
+      if (TRACK && trkD) { TK = prepTrack(trkD); RG = trackRG(); } else RG = prepRG(d);
+      if (TK && stationsAll) {                                // ?track: each station icon sits on its station connector (some are moved onto their lines, 30 Nov)
+        const at = {}; for (const n of TK.T.nodes) if (n.kind === "station") for (const id of n.stations || []) at[id] = n;
+        const used = new Set(), parentOf = {}, linesAt = n => Object.keys(TK.T.lines).filter(l => (TK.T.lines[l].stations || []).includes(n.id));
+        stnD.stations.forEach((s, i) => { const n = at[s.id] || (s.ids || []).map(x => at[x]).find(Boolean); if (n && stationsAll[i]) { stationsAll[i].x = n.x; stationsAll[i].y = n.y; used.add(n.id); for (const x of s.ids || []) parentOf[x] = i; } });
+        // 1 Dec: stations that stations.js keeps as one icon but the track graph splits (tools/geo/station_splits.json) get their own icon and name here
+        for (const n of TK.T.nodes) {
+          if (n.kind !== "station" || used.has(n.id)) continue;
+          const pi = (n.stations || []).map(x => parentOf[x]).find(x => x !== undefined), par = pi !== undefined ? stationsAll[pi] : null, lines = linesAt(n);
+          stationsAll.push({ name: n.name, x: n.x, y: n.y, lines, modes: [...new Set(lines.map(l => TK.T.lines[l].mode))], rank: par ? par.rank * 0.5 : lines.length * 0.5 });
+          if (par) { const left = linesAt(at[stnD.stations[pi].id] || n); if (left.length) par.lines = left; }      // the station it came from keeps only its own lines
+        }
+        applyOutline();
+      }
+      const LG = TK ? trackLiveGraph() : null;
+      if (window.UndercurrentFullMapLive) { LIVE = window.UndercurrentFullMapLive.create({ scope, graph: LG || d, apiUrl, colour: lineColour, onChange: livePanel, lineShown: lineOn, alias: LG && LG.alias, laneAt: TK ? (lid, ei, dist) => trackLaneAt(ei, lid, dist, stripeOf(lineW())) : null }); try { const c = document.querySelector('input[name="lbl"]:checked'); if (c && c.value === "num") show.train = "vid"; } catch (x) {} LIVE.setLabels(show.train); }
       dirty();
     }
     loadJS("geo/rail_graph.js", "UC_RAILGRAPH", d => { railD = d; railReady(); }); ensureNR();
